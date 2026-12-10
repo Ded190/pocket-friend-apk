@@ -25,9 +25,26 @@ jobs:
         run: |
           pip install buildozer cython==0.29.36
           sudo apt-get update
-          sudo apt-get install -y zip openjdk-17-jdk autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libffi-dev libssl-dev ccache
+                    sudo apt-get install -y zip openjdk-17-jdk autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libffi-dev libssl-dev ccache
+
+      - name: Fix build-tools picker (пропуск rc-версий)
+        run: |
+          python - <<'PYEOF'
+          import buildozer.targets.android as t
+          p = t.__file__
+          src = open(p, encoding='utf-8').read()
+          old = "        latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          new = ("        stable = [v for v in available_v_build_tools if not v.is_prerelease]\n"
+                 "        latest_v_build_tools = sorted(stable)[-1] if stable else sorted(available_v_build_tools)[-1]")
+          if old in src:
+              open(p, 'w', encoding='utf-8').write(src.replace(old, new))
+              print('buildozer patched:', p)
+          else:
+              print('вшитый выбор версии не найден — пропускаю, возможно уже исправлено')
+          PYEOF
 
       - name: Remember signing key
+
         uses: actions/cache@v4
         with:
           path: ~/.android
