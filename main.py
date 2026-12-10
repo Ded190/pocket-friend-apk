@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ============================================================
 #  КАРМАННЫЙ ТОВАРИЩ — чат-интерфейс (Kivy) v0.1
-#  Файлы проекта: main.py (этот) + bot_core.py (логика бота v0.5)
+#  Файлы проекта: main.py (этот) + bot_core.py (логика бота v0.10)
 #  Сборка: buildozer.spec + .github/workflows/build.yml → APK
 # ============================================================
 import os, re, json, threading
@@ -179,9 +179,22 @@ class ChatApp(App):
         b.bind(height=row.setter("height"))
         self.grid.add_widget(row)
         Clock.schedule_once(self.scroll_end, 0.05)
-
     def scroll_end(self, *a):
         self.scroll.scroll_y = 0
+
+    def add_image(self, url):
+        """Картинка в чате: подгружается по сети, при ошибке тихо пропускается."""
+        try:
+            from kivy.uix.image import AsyncImage
+            img = AsyncImage(source=url, size_hint_y=None, height=dp(190),
+                             allow_stretch=True, keep_ratio=True)
+            row = BoxLayout(size_hint_y=None, height=dp(190), padding=[dp(10), 0])
+            row.add_widget(img)
+            row.add_widget(Widget(size_hint_x=0.2))
+            self.grid.add_widget(row)
+            Clock.schedule_once(self.scroll_end, 0.05)
+        except Exception:
+            pass
 
     def on_net_event(self, kind, t):
         msg = bot_core.NET_UP if kind == "up" else bot_core.NET_DOWN
@@ -213,8 +226,12 @@ class ChatApp(App):
         self.add_bubble(text, mine=True)
         threading.Thread(target=self.worker, args=(text,), daemon=True).start()
 
-    def worker(self, text):
+        def worker(self, text):
         reply = bot_core.handle_message(text, self.mem, self.state)
+        # картинки из ответа бота: [IMG:ссылка] -> показываем в чате
+        imgs = re.findall(r"\[IMG:(\S+?)\]", reply)
+        if imgs:
+            reply = re.sub(r"\s*\[IMG:\S+?\]", "", reply).strip()
         # знакомство с именем (как в консольной версии)
         if self.state.get("ask_name") and not any(re.search(p, text.lower()) for p, _ in bot_core.RULES):
             words = re.findall(r"[а-яёa-z\-]{2,}", text.lower())
@@ -225,8 +242,10 @@ class ChatApp(App):
                 reply = f"Приятно, {self.mem['name']}! Запомнил на века. Скажи «помощь» — узнаешь мои умения."
             else:
                 reply += "\nА между делом — как тебя зовут?"
-        bot_core.save_mem(self.mem)
+              bot_core.save_mem(self.mem)
         Clock.schedule_once(lambda dt: self.add_bubble(reply), 0)
+        for u in imgs:
+            Clock.schedule_once(lambda dt, url=u: self.add_image(url), 0.15)
 
     def on_stop(self):
         try:
