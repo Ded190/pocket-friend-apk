@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  КАРМАННЫЙ ТОВАРИЩ — офлайн-болталка v0.7
+#  КАРМАННЫЙ ТОВАРИЩ — офлайн-болталка v0.10
 #  v0.3: словарь по ссылке + автообновление при появлении сети.
 #  v0.4: толковый словарь (words): «что такое X», «дай слово».
 #  v0.5: интернет по умному: «прочитай:», «вики:», автодосмотр в Википедии.
@@ -11,7 +11,10 @@
 #    напоминания («напомни в 21:00: текст» + уведомление Android).
 #  v0.8: авто-подтяжка памяти с GitHub при первом запуске на новом телефоне,
 #    публичное чтение без токена (репо публичный),
-#    запрос разрешений (микрофон/камера/уведомления) — в main.py.
+#  v0.9: «найди: X» — сам находит в Википедии, отвечает кратко (2–3 предложения)
+#    и запоминает в свой словарь — словарь пополняется сам.
+#  v0.10: поиск не только по Википедии (запасной: DuckDuckGo Instant Answer),
+#    картинки статей в ответах ([IMG:...]) — в чате APK показываются картинкой.
 #  Формат словаря (dictionary.json):
 #    {
 #      "words":  {"хомяк": "маленький пушистый друг"},
@@ -230,17 +233,63 @@ def wiki_summary_title(title):
             d = json.loads(f.read().decode("utf-8"))
         extract = (d.get("extract") or "").strip()
         if not extract:
-            return None
-        return {
+        return None
+            return {
             "title": d.get("title", title),
             "extract": extract[:1200],
             "url": (d.get("content_urls") or {}).get("desktop", {}).get("page", ""),
+            "image": (d.get("thumbnail") or {}).get("source") or "",
         }
+       except Exception:
+        return None
+
+
+def brief(text, max_sents=3, max_chars=300):
+    """Краткая выжимка: первые 2-3 предложения, не длиннее max_chars."""
+    text = (text or "").strip()
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out = " ".join(parts[:max_sents]).strip()
+    if len(out) > max_chars:
+        out = out[:max_chars].rsplit(" ", 1)[0] + "…"
+    return out
+
+
+def ddg_lookup(query):
+    """Запасной поиск: DuckDuckGo Instant Answer (без ключей). None при неудаче."""
+    try:
+        q = urllib.parse.quote(query.strip())
+        u = f"https://api.duckduckgo.com/?q={q}&format=json&no_html=1&skip_disambig=1"
+        req = urllib.request.Request(u, headers={"User-Agent": "PocketFriend/0.10 (offline chat bot)"})
+        with urllib.request.urlopen(req, timeout=10) as f:
+            d = json.loads(f.read().decode("utf-8"))
+        text = (d.get("AbstractText") or d.get("Abstract") or "").strip()
+        if not text and d.get("RelatedTopics"):
+            text = (d["RelatedTopics"][0].get("Text") or "").strip()
+        if not text:
+            return None
+        img = (d.get("Image") or "").strip()
+        if img.startswith("//"):
+            img = "https:" + img
+        if img and not img.startswith("http"):
+            img = ""
+        return {"title": d.get("Heading") or query, "extract": text[:1200],
+                "url": d.get("AbstractURL") or "", "image": img,
+                "source": d.get("AbstractSource") or "DuckDuckGo"}
     except Exception:
         return None
 
 
+def smart_lookup(query):
+    """Умный поиск: сначала Википедия, если пусто — запасной. None, если нигде нет."""
+    d = wiki_lookup(query)
+    if d:
+        d["source"] = "Википедия"
+        return d
+    return ddg_lookup(query)
+
+
 def fetch_url_text(url, limit=4000):
+
     """Скачать страницу и вытащить чистый текст без тегов."""
     req = urllib.request.Request(url, headers={"User-Agent": "PocketFriend/0.5"})
     with urllib.request.urlopen(req, timeout=10) as f:
@@ -745,7 +794,7 @@ def handle_message(text, mem, state):
                         f"«{text_page[:500]}…»\nСпроси «что ты прочитал», чтобы увидеть список.")
             except Exception as e:
                 return f"Страницу не прочитать: {type(e).__name__}. Проверь ссылку и сеть."
-        if kind == "WIKI_FIND":
+                if kind == "WIKI_FIND":
             q = match.group(1).strip()
             d = wiki_lookup(q)
             if d:
@@ -782,7 +831,7 @@ def handle_message(text, mem, state):
                     "• болтать: «как дела», «мне скучно», «я устал»\n"
                     "• сторожить сеть: сообщу, когда интернет появится/пропадёт\n"
                     "• искать: «поиск: рецепт блинов» — открою браузер\n"
-                    "• вики: «вики: кот» — короткий ответ из Википедии (сеть)\n"
+                    "• найти: «найди: кот» — Википедия, а если там пусто — ещё поиск: кратко, с картинкой, запомнит (сеть)\n"
                     "• читать: «прочитай: ссылка» — сохраню страницу, «что ты прочитал»\n"
                     "• гитхаб: «запиши в гитхаб: ...», «гитхаб» — статус и настройка\n"
                     "• бэкап: «бэкап» и «восстанови» — память в GitHub\n"
