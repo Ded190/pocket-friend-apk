@@ -11,6 +11,7 @@
 #    напоминания («напомни в 21:00: текст» + уведомление Android).
 #  v0.8: авто-подтяжка памяти с GitHub при первом запуске на новом телефоне,
 #    публичное чтение без токена (репо публичный),
+#    запрос разрешений (микрофон/камера/уведомления) — в main.py.
 #  v0.9: «найди: X» — сам находит в Википедии, отвечает кратко (2–3 предложения)
 #    и запоминает в свой словарь — словарь пополняется сам.
 #  v0.10: поиск не только по Википедии (запасной: DuckDuckGo Instant Answer),
@@ -232,15 +233,16 @@ def wiki_summary_title(title):
         with urllib.request.urlopen(req, timeout=10) as f:
             d = json.loads(f.read().decode("utf-8"))
         extract = (d.get("extract") or "").strip()
-        if not extract:
-        return None
-            return {
+              if not extract:
+            return None
+        return {
             "title": d.get("title", title),
             "extract": extract[:1200],
             "url": (d.get("content_urls") or {}).get("desktop", {}).get("page", ""),
             "image": (d.get("thumbnail") or {}).get("source") or "",
-        }
-       except Exception:
+              }
+    except Exception:
+
         return None
 
 
@@ -289,7 +291,6 @@ def smart_lookup(query):
 
 
 def fetch_url_text(url, limit=4000):
-
     """Скачать страницу и вытащить чистый текст без тегов."""
     req = urllib.request.Request(url, headers={"User-Agent": "PocketFriend/0.5"})
     with urllib.request.urlopen(req, timeout=10) as f:
@@ -754,16 +755,17 @@ def handle_message(text, mem, state):
             if hits:
                 w0 = max(hits, key=len)
                 return f"Точного «{q}» нет, но есть похожее: 📖 {w0} — {words[w0]}"
-            # слова нет — а сеть есть? спросим Википедию и запомним
+            # слова нет — а сеть есть? спросим умный поиск и запомним
             w = state.get("watcher")
             if w and w.state is True:
-                d = wiki_lookup(q)
+                d = smart_lookup(q)
                 if d:
-                    definition = d["extract"][:300]
+                    definition = brief(d["extract"])
                     state["dict_words"][q] = definition
                     saved = save_word_to_local(q, definition)
                     extra = " Записал в свой словарь — теперь знаю и офлайн 🧠" if saved else ""
-                    return f"В словаре не было, но нашёл в Википедии:\n📖 {d['title']} — {d['extract'][:400]}{extra}"
+                    img = f"\n[IMG:{d['image']}]" if d.get("image") else ""
+                    return f"Нашёл в интернете:\n📖 {d['title']} — {definition}{extra}{img}"
             return f"«{q}» в моём словаре не нашёл. Добавь это слово в файл словаря — и я запомню 🙂"
         if kind == "WORD_RANDOM":
             words = state.get("dict_words", {})
@@ -794,14 +796,21 @@ def handle_message(text, mem, state):
                         f"«{text_page[:500]}…»\nСпроси «что ты прочитал», чтобы увидеть список.")
             except Exception as e:
                 return f"Страницу не прочитать: {type(e).__name__}. Проверь ссылку и сеть."
-                if kind == "WIKI_FIND":
+               if kind == "WIKI_FIND":
             q = match.group(1).strip()
-            d = wiki_lookup(q)
+            d = smart_lookup(q)
             if d:
+                short = brief(d["extract"])
                 remember_page(mem, d["url"] or "wiki:" + q, d["extract"], d["title"])
                 save_mem(mem)
-                return f"📖 {d['title']}: {d['extract']}\n(Сохранил в памяти — офлайн тоже вспомню)"
-            return "В Википедии не нашлось, либо сети нет. Попробуй «поиск: ...» — открою браузер."
+                state["dict_words"][q] = short         # в живой словарь сессии
+                saved = save_word_to_local(q, short)   # и в dictionary.json — бот учится сам
+                extra = " Запомнил в словарь — теперь знаю и без сети 🧠" if saved else ""
+                img = f"\n[IMG:{d['image']}]" if d.get("image") else ""
+                lead = pick(["Слушай, вот что нашёл:", "Нашёл! Смотри:", "Так вот, нашёл интересное:"])
+                return f"{lead}\n📖 {d['title']}: {short}{extra}{img}"
+            return ("Ни в Википедии, ни в запасном поиске не нашлось — либо сети нет. "
+                    "Открою браузер: скажи «поиск: " + q + "».")
         if kind == "PAGES_LIST":
             pages = mem.get("saved_pages", [])
             if not pages:
