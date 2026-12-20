@@ -543,11 +543,11 @@ def parse_when(raw):
                 dur = n / 60.0
             elif u.startswith("дн"):
                 dur = n * 24.0
-            else:
-                dur = float(n)
+             else:
+                 dur = float(n)
+        if dur > 720:  # дольше месяца задача не бывает — режем                 
+            dur = 720.0
         text = _cut(text, md)
-
-    now = datetime.now()
 
     rel = re.search(r"через\s+(полчаса|пару часов|полтора часа|полутора часов|(\d+|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|двух|трёх|четырёх|пяти|шести|семи|восьми|девяти|десяти)\s*(минут(?:[ыуа]|е|ой|ам|ами|ах)?|мин\b|час(?:ов|а|у|ом|ах|ами|е)?|час\b|дн(?:ей|я|ём|ем)|день)?|час(?:а|у)?)", text, re.I)
     if rel:
@@ -564,11 +564,11 @@ def parse_when(raw):
             num = rel.group(2)
             n = WORD_NUM.get(num.lower()) or float(num)
             mins = n * 60 if u.startswith(("час", "ч")) else (n * 1440 if u.startswith("дн") else n)
-        text = _cut(text, rel)
-        return now + timedelta(minutes=mins), dur, _clean_task_text(text), urgent
-
-    hh = mm = None
-    day_off = 0
+             n = WORD_NUM.get(num.lower()) or float(num)            
+             mins = n * 60 if u.startswith(("час", "ч")) else (n * 1440 if u.startswith("дн") else n)
+         if mins > 5256000:  # дальше 10 лет вперёд не бывает — режем
+             mins = 5256000
+         text = _cut(text, rel)
     wday = None
 
     mw = re.search(r"в\s+(понедельник|вторник|среду|среды|четверг|четверга|пятницу|пятницы|субботу|субботы|воскресенье|воскресенья|пн\b|вт\b|ср\b|чт\b|пт\b|сб\b|вс\b)",
