@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  КАРМАННЫЙ ТОВАРИЩ — офлайн-болталка v0.11
-#  v0.11: тот же голосовой планировщик, что в bot_core (консольная версия).
+#  КАРМАННЫЙ ТОВАРИЩ — офлайн-болталка v0.13
+#  v0.13: настоящий поиск по Википедии (list=search + выжимка статьи)
+#    И поиск по ключевым словам во всём интернете (DuckDuckGo, без ключей):
+#    «гугли: запрос» — топ-5 сайтов, «прочитай 1..5» — прочитать и запомнить;
+#    журнал знаний knowledge.jsonl (лимит 100000, команда «лимит знаний: N»)
+#    + человекочитаемый knowledge.md (последние 200) — всё найденное бот сам
+#    записывает локально и в GitHub; офлайн «что такое X», «вики: X»,
+#    «гугли: X» отвечают из журнала знаний; «что нашёл» — журнал.
 #  v0.3: словарь по ссылке + автообновление при появлении сети.
 #  v0.4: толковый словарь (words): «что такое X», «дай слово».
 #  v0.5: интернет по умному: «прочитай:», «вики:», автодосмотр в Википедии.
@@ -21,7 +27,7 @@
 #    }
 #  Python 3, только стандартная библиотека. Pydroid 3 / ПК.
 # ============================================================
-import json, random, re, os, socket, threading, base64
+import json, random, re, os, socket, threading, base64, time, html
 import urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timedelta
 
@@ -36,6 +42,12 @@ SAVE = os.path.join(DATA_DIR, "chatbot_memory.json")
 DICT_SAVE = os.path.join(DATA_DIR, "dictionary.json")
 GH_REPO_FILE = os.path.join(DATA_DIR, "github_repo.txt")
 GH_TOKEN_FILE = os.path.join(DATA_DIR, "github_token.txt")
+KNOW_SAVE = os.path.join(DATA_DIR, "knowledge.jsonl")
+KNOW_MD = os.path.join(DATA_DIR, "knowledge.md")
+KNOW_LIMIT_FILE = os.path.join(DATA_DIR, "knowledge_limit.txt")
+KNOW_LIMIT_DEFAULT = 100000   # сколько записей хранить (меняется: «лимит знаний: N»)
+KNOW_GH_MAX = 200             # сколько свежих записей выгружаем в knowledge.md/GitHub
+KNOW_FILE_MAX = 100 * 1024 * 1024  # защита телефона: журнал не растёт больше 100 МБ
 
 # публичный репозиторий, откуда бот сам подтягивает бэкап на новом телефоне
 AUTO_REPO = "Ded190/pocket-friend-apk"
@@ -90,6 +102,11 @@ RULES = [
     (r"^прочитай[:\s]+(https?://\S+)", "READ_URL"),
     (r"^(?:вики|найди|погугли)[:\s]+(.+)", "WIKI_FIND"),
     (r"что ты прочитал|какие страницы|что сохранил", "PAGES_LIST"),
+    (r"^что наш[её]л|^мои знания|^знания$|^что знаю", "KNOWLEDGE_LIST"),
+    (r"^очисти знания|^забудь знания", "KNOWLEDGE_CLEAR"),
+    (r"^лимит знаний[:\s]+(\d+)", "KNOW_LIMIT_SET"),
+    (r"^(?:гугли|интернет|погугли в интернете)[:\s]+(.+)", "WEB_SEARCH"),
+    (r"^прочитай\s+(\d+)$", "READ_RESULT"),
     (r"^поиск[:\s]+(.+)", "SEARCH"),
     (r"^сеть$|есть ли интернет|какая сеть|интернет\?", "NET_STATUS"),
     (r"помощь|что ты умеешь|команды", "HELP"),
@@ -248,6 +265,200 @@ def wiki_summary_title(title):
         return None
 
 
+def wiki_search(query):
+    """Настоящий поиск по Википедии: до 3 подходящих статей по запросу."""
+    try:
+        q = urllib.parse.quote(query.strip())
+        u = (f"https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch={q}"
+             f"&srlimit=3&format=json")
+        req = urllib.request.Request(u, headers={"User-Agent": "PocketFriend/0.13"})
+        with urllib.request.urlopen(req, timeout=10) as f:
+            d = json.loads(f.read().decode("utf-8"))
+        hits = d.get("query", {}).get("search", [])
+        return [h.get("title", "") for h in hits if h.get("title")]
+    except Exception:
+        return []
+
+
+def _clean_html_text(h):
+    t = re.sub(r"<[^>]+>", "", h)
+    return re.sub(r"\s+", " ", html.unescape(t)).strip()
+
+
+def _fix_result_url(url_):
+    """Разворачиваем редиректы поисковиков до настоящей ссылки."""
+    if url_.startswith("//"):
+        url_ = "https:" + url_
+    try:
+        if "duckduckgo.com/l/?" in url_:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url_).query)
+            if qs.get("uddg"):
+                return qs["uddg"][0]
+        if "bing.com/ck/a?" in url_:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url_).query)
+            u = (qs.get("u") or [""])[0]
+            if u.startswith("a1"):
+                b = u[2:] + "=" * (-len(u[2:]) % 4)
+                return base64.urlsafe_b64decode(b).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    return url_
+
+
+def _search_ddg(query, n):
+    """DuckDuckGo (lite-версия): простой HTML, без ключей."""
+    q = urllib.parse.quote(query.strip())
+    u = f"https://lite.duckduckgo.com/lite/?q={q}&kl=ru-ru"
+    req = urllib.request.Request(
+        u, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 11; SM-A315F) "
+                                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+                    "Accept-Language": "ru-RU,ru;q=0.9"})
+    with urllib.request.urlopen(req, timeout=12) as f:
+        page = f.read(300_000).decode("utf-8", errors="ignore")
+    raw_links = re.findall(r'<a[^>]+class="result-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                           page, re.S)
+    if not raw_links:
+        raw_links = re.findall(r'<a[^>]+href="([^"]+)"[^>]+rel="nofollow"[^>]*>(.*?)</a>',
+                               page, re.S)
+    snippets = re.findall(r'class="result-snippet"[^>]*>(.*?)</td>', page, re.S)
+    results = []
+    for i in range(min(n, len(raw_links))):
+        url_, ttl = raw_links[i]
+        ttl = _clean_html_text(ttl)
+        if not ttl:
+            continue
+        if not (url_.startswith("http") or url_.startswith("//")):
+            continue
+        sn = _clean_html_text(snippets[i]) if i < len(snippets) else ""
+        results.append({"title": ttl, "url": _fix_result_url(url_), "snippet": sn[:300]})
+    return results
+
+
+def _search_bing(query, n):
+    """Bing: обычная страница выдачи, парсим органические блоки b_algo."""
+    q = urllib.parse.quote(query.strip())
+    u = f"https://www.bing.com/search?q={q}&setlang=ru&count={max(n, 10)}"
+    req = urllib.request.Request(
+        u, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 11; SM-A315F) "
+                                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+                    "Accept-Language": "ru-RU,ru;q=0.9"})
+    with urllib.request.urlopen(req, timeout=12) as f:
+        page = f.read(400_000).decode("utf-8", errors="ignore")
+    blocks = page.split('<li class="b_algo"')[1:]
+    results = []
+    for b in blocks[:n]:
+        m = re.search(r'<h2[^>]*><a[^>]+href="(http[^"]+)"[^>]*>(.*?)</a>', b, re.S)
+        if not m:
+            continue
+        ttl = _clean_html_text(m.group(2))
+        if not ttl:
+            continue
+        sn = re.search(r'<p[^>]*>(.*?)</p>', b, re.S)
+        snippet = _clean_html_text(sn.group(1))[:300] if sn else ""
+        results.append({"title": ttl, "url": _fix_result_url(m.group(1)), "snippet": snippet})
+    return results
+
+
+def web_search(query, n=5):
+    """Поиск по ключевым словам во всём интернете. Каскад движков без ключей:
+    сначала DuckDuckGo, если пусто — Bing, если и там пусто — пустой список
+    (тогда бот предложит открыть браузер). Возвращает [{"title","url","snippet"}]."""
+    if not (query or "").strip():
+        return []
+    for engine in (_search_ddg, _search_bing):
+        try:
+            results = engine(query, n)
+            if results:
+                return results
+        except Exception:
+            continue
+    return []
+
+
+def web_answer(q, mem, state):
+    """Поиск по ключевым словам: офлайн-журнал -> веб-поиск -> топ-5.
+    Возвращает (ответ, None). Результаты запоминает в state['last_web_results']."""
+    if not (q or "").strip():
+        return "А что искать? Например: «гугли: рецепт блинов»", None
+    w = state.get("watcher")
+    online = None
+    if w is not None:
+        if w.state is None:
+            try:
+                online = bool(w.check_once())
+            except Exception:
+                online = False
+        else:
+            online = w.state
+    if online is not True:
+        rep, _hit = knowledge_reply(q)
+        return rep, None
+    res = web_search(q)
+    if not res:
+        return ("В сети по «" + q.strip() + "» ничего не нашлось (или поиск не ответил). "
+                "Попробуй «вики: запрос» — там точнее."), None
+    state["last_web_results"] = res
+    state["last_web_query"] = q.strip()
+    lines = []
+    for i, r in enumerate(res, 1):
+        lines.append(f"{i}. {r['title']}\n   {r['snippet']}\n   {r['url']}")
+    rep = ("Вот что нашёл по «" + q.strip() + "»:\n" + "\n".join(lines) +
+           "\nСкажи «прочитай 1»..«прочитай " + str(len(res)) + "» — прочитаю страницу целиком "
+           "и сохраню в журнал знаний.")
+    return rep, None
+
+
+def wiki_answer(q, mem, state):
+    """Полный цикл: офлайн-журнал -> вики-поиск -> (пусто? веб-поиск) -> сохранить -> GitHub."""
+    if not (q or "").strip():
+        return "А что искать? Например: «вики: кот»", None
+    w = state.get("watcher")
+    online = None
+    if w is not None:
+        if w.state is None:
+            try:
+                online = bool(w.check_once())
+            except Exception:
+                online = False
+        else:
+            online = w.state
+    if online is not True:
+        rep, _hit = knowledge_reply(q)
+        return rep, None
+    titles = wiki_search(q)
+    if not titles:
+        d0 = wiki_lookup(q)
+        if d0:
+            titles = [d0["title"]]
+    if not titles:
+        res = web_search(q)
+        if res:
+            state["last_web_results"] = res
+            state["last_web_query"] = q.strip()
+            lines = []
+            for i, r in enumerate(res[:5], 1):
+                lines.append(f"{i}. {r['title']}\n   {r['snippet']}\n   {r['url']}")
+            rep = ("В Википедии по «" + q.strip() + "» не нашлось, зато нашёл в сети:\n" +
+                   "\n".join(lines) +
+                   "\nСкажи «прочитай 1»..«5» — прочитаю и сохраню.")
+            return rep, None
+        opened = open_search(q)
+        return ("В Википедии и интернете «" + q.strip() + "» не нашлось." +
+                (" Открыл обычный поиск в браузере." if opened else
+                 " И браузер не открылся — проверь сеть.")), None
+    d = wiki_summary_title(titles[0])
+    if not d:
+        return (f"Нашёл статьи: {', '.join(titles)} — выжимку прочитать не смог. "
+                f"Попробуй точнее: «вики: {titles[0]}»."), None
+    remember_page(mem, d["url"] or "wiki:" + q, d["extract"], d["title"])
+    save_mem(mem)
+    pushed = remember_knowledge(q, d["title"], d["extract"], d.get("url", ""))
+    rep = f"📖 {d['title']}:\n{d['extract'][:600]}\n(сохранил в журнал знаний и память){pushed}"
+    if len(titles) > 1:
+        rep += f"\nЕщё нашёл: {', '.join(titles[1:3])} — спроси «вики: <название>»."
+    return rep, d
+
+
 def fetch_url_text(url, limit=4000):
     """Скачать страницу и вытащить чистый текст без тегов."""
     req = urllib.request.Request(url, headers={"User-Agent": "PocketFriend/0.5"})
@@ -290,6 +501,149 @@ def save_word_to_local(word, definition):
         return False
 
 
+# ---------------- журнал знаний (jsonl + офлайн-ответы) ----------------
+
+_gh_push_state = {"last": 0.0}
+
+
+def load_knowledge():
+    """Журнал знаний: построчный JSON (knowledge.jsonl). Если ключ встречался
+    много раз — действует самая поздняя запись (читаем файл по порядку)."""
+    kb = {}
+    try:
+        with open(KNOW_SAVE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                    kb[(e.get("q") or "").lower().strip()[:60]] = e
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return kb
+
+
+def append_knowledge(entry):
+    """Дописать запись в конец журнала — быстро, без перезаписи всего файла."""
+    try:
+        with open(KNOW_SAVE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def knowledge_limit():
+    try:
+        with open(KNOW_LIMIT_FILE, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return KNOW_LIMIT_DEFAULT
+
+
+def set_knowledge_limit(n):
+    try:
+        with open(KNOW_LIMIT_FILE, "w", encoding="utf-8") as f:
+            f.write(str(n))
+        return True
+    except Exception:
+        return False
+
+
+def trim_knowledge():
+    """Если журнал разросся сверх безопасного размера — переупаковка:
+    оставляем самые свежие записи (не больше лимита и не больше KNOW_FILE_MAX)."""
+    try:
+        if not os.path.exists(KNOW_SAVE):
+            return
+        if os.path.getsize(KNOW_SAVE) <= KNOW_FILE_MAX:
+            return
+        kb = load_knowledge()
+        entries = sorted(kb.values(), key=lambda e: e.get("ts", ""), reverse=True)
+        limit = knowledge_limit()
+        tmp = KNOW_SAVE + ".tmp"
+        total, kept = 0, 0
+        with open(tmp, "w", encoding="utf-8") as f:
+            for e in entries:
+                line = json.dumps(e, ensure_ascii=False) + "\n"
+                if kept >= limit or total + len(line) > int(KNOW_FILE_MAX * 0.9):
+                    break
+                f.write(line)
+                total += len(line)
+                kept += 1
+        os.replace(tmp, KNOW_SAVE)
+    except Exception:
+        pass
+
+
+def knowledge_reply(q):
+    """Ответ без сети из журнала знаний. Возвращает (текст, найдено)."""
+    kb = load_knowledge()
+    e = kb.get((q or "").lower().strip())
+    if e:
+        return (f"Сети нет, отвечаю из своих знаний ({e['ts']}):\n"
+                f"📖 {e['title']}: {e['text'][:600]}"), True
+    for key, e2 in kb.items():
+        if key in q.lower() or q.lower() in key:
+            return (f"Сети нет, но похоже это из моих знаний: «{e2['title']}»:\n"
+                    f"{e2['text'][:500]}\n(для точного ответа нужен интернет)"), True
+    return ("Сети нет, а в моём журнале знаний этого не было. "
+            "Когда появится интернет — спроси ещё раз."), False
+
+
+def knowledge_to_md(kb, max_items=KNOW_GH_MAX):
+    """Человекочитаемый журнал: последние max_items записей (телефон и GitHub не грузим)."""
+    entries = sorted(kb.values(), key=lambda e: e.get("ts", ""), reverse=True)
+    lines = ["# Знания Карманного Товарища", "",
+             f"Обновлено: {datetime.now().strftime('%d.%m.%Y %H:%M')} | всего записей: {len(kb)}"
+             f" | в этом файле — последние {min(len(entries), max_items)}", ""]
+    for e in entries[:max_items]:
+        lines.append(f"## {e.get('title') or e.get('q', '')}")
+        lines.append(f"- запрос: {e.get('q', '')}")
+        if e.get("url"):
+            lines.append(f"- источник: {e.get('url')}")
+        lines.append(f"- время: {e.get('ts', '')}")
+        lines.append("")
+        lines.append(e.get("text", "")[:1500])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def push_knowledge_to_github():
+    """Выложить журнал в GitHub: knowledge.md (последние записи) в репозитории.
+    Не чаще раза в 2 минуты, чтобы не тревожить API зря."""
+    repo, token = gh_config()
+    if not (repo and token):
+        return ""
+    if time.time() - _gh_push_state["last"] < 120:
+        return ""
+    kb = load_knowledge()
+    ok, _ = github_put(repo, token, "knowledge.md", knowledge_to_md(kb),
+                       f"PocketFriend: знания ({len(kb)} записей)")
+    _gh_push_state["last"] = time.time()
+    if ok:
+        return f"\nОтправил в GitHub: {repo}/knowledge.md ({len(kb)} записей)."
+    return "\nВ GitHub записать не вышло — запишу при следующем обновлении."
+
+
+def remember_knowledge(q, title, text, url=""):
+    """Записать найденное: дописать в журнал + knowledge.md + автопуш в GitHub."""
+    try:
+        entry = {"q": q, "title": title, "text": (text or "")[:1500], "url": url,
+                 "ts": datetime.now().strftime("%d.%m.%Y %H:%M")}
+        append_knowledge(entry)
+        trim_knowledge()
+        try:
+            with open(KNOW_MD, "w", encoding="utf-8") as f:
+                f.write(knowledge_to_md(load_knowledge()))
+        except Exception:
+            pass
+        return push_knowledge_to_github()
+    except Exception:
+        return ""
 # ---------------- GitHub: запись в ваш репозиторий ----------------
 
 def gh_config():
@@ -440,6 +794,8 @@ def due_reminders(mem):
         keep.append(r)
     mem["reminders"] = keep
     return fired
+
+
 # ---------------- планировщик задач (план, сроки) ----------------
 
 WEEKDAYS = {
@@ -1027,17 +1383,14 @@ def handle_message(text, mem, state):
             if hits:
                 w0 = max(hits, key=len)
                 return f"Точного «{q}» нет, но есть похожее: 📖 {w0} — {words[w0]}"
-            # слова нет — а сеть есть? спросим Википедию и запомним
-            w = state.get("watcher")
-            if w and w.state is True:
-                d = wiki_lookup(q)
-                if d:
-                    definition = d["extract"][:300]
-                    state["dict_words"][q] = definition
-                    saved = save_word_to_local(q, definition)
-                    extra = " Записал в свой словарь — теперь знаю и офлайн 🧠" if saved else ""
-                    return f"В словаре не было, но нашёл в Википедии:\n📖 {d['title']} — {d['extract'][:400]}{extra}"
-            return f"«{q}» в моём словаре не нашёл. Добавь это слово в файл словаря — и я запомню 🙂"
+            # слова нет — есть ли сеть? если да: настоящий поиск; если нет: журнал знаний
+            rep, d = wiki_answer(q, mem, state)
+            if d:
+                definition = d["extract"][:300]
+                state["dict_words"][q] = definition
+                if save_word_to_local(q, definition):
+                    rep += "\nЗаписал в свой словарь — теперь знаю и офлайн 🧠"
+            return rep
         if kind == "WORD_RANDOM":
             words = state.get("dict_words", {})
             if not words:
@@ -1069,18 +1422,65 @@ def handle_message(text, mem, state):
                 return f"Страницу не прочитать: {type(e).__name__}. Проверь ссылку и сеть."
         if kind == "WIKI_FIND":
             q = match.group(1).strip()
-            d = wiki_lookup(q)
-            if d:
-                remember_page(mem, d["url"] or "wiki:" + q, d["extract"], d["title"])
-                save_mem(mem)
-                return f"📖 {d['title']}: {d['extract']}\n(Сохранил в памяти — офлайн тоже вспомню)"
-            return "В Википедии не нашлось, либо сети нет. Попробуй «поиск: ...» — открою браузер."
+            rep, _d = wiki_answer(q, mem, state)
+            return rep
         if kind == "PAGES_LIST":
             pages = mem.get("saved_pages", [])
             if not pages:
                 return "Пока ничего не читал. Дай мне страницу: «прочитай: ссылка» или «вики: запрос»."
             lines = "\n".join(f"• {p.get('title') or p['url']} ({p['ts']})" for p in pages[-5:])
             return f"Вот что у меня на полке:\n{lines}"
+        if kind == "KNOWLEDGE_LIST":
+            kb = load_knowledge()
+            if not kb:
+                return ("Журнал знаний пока пуст. Наполни его: «вики: запрос», «гугли: запрос» "
+                        "или «что такое слово» — всё найденное сохраняю в журнал и на GitHub.")
+            items = sorted(kb.values(), key=lambda e: e.get("ts", ""), reverse=True)
+            lines = "\n".join(f"• {e.get('q', '?')} → {e.get('title', '')} ({e.get('ts', '')})"
+                              for e in items[-15:])
+            pushed = push_knowledge_to_github()
+            return (f"Мои знания: {len(kb)} записей (лимит {knowledge_limit()}).\n{lines}\n"
+                    f"Спроси «что такое ...» — отвечу даже офлайн.{pushed}")
+        if kind == "KNOWLEDGE_CLEAR":
+            n = len(load_knowledge())
+            for p in (KNOW_SAVE, KNOW_MD):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            return f"Журнал знаний стёр ({n} записей). В GitHub старая версия осталась до следующего обновления."
+        if kind == "KNOW_LIMIT_SET":
+            n = int(match.group(1))
+            if not (1 <= n <= 1000000):
+                return "Лимит — от 1 до 1 000 000 записей."
+            if set_knowledge_limit(n):
+                return f"Принято: журнал знаний теперь хранит до {n} записей."
+            return "Не смог сохранить лимит — файл настроек не пишется."
+        if kind == "WEB_SEARCH":
+            q = match.group(1).strip()
+            rep, _d = web_answer(q, mem, state)
+            return rep
+        if kind == "READ_RESULT":
+            n = int(match.group(1))
+            res = state.get("last_web_results") or []
+            if not res:
+                return "Сначала поиск: «гугли: запрос», потом «прочитай 1»..«5»."
+            if not (1 <= n <= len(res)):
+                return f"Есть результаты 1..{len(res)}. Скажи, какой прочитать: «прочитай 2»."
+            r = res[n - 1]
+            try:
+                text_page = fetch_url_text(r["url"], limit=5000)
+            except Exception as e:
+                return f"Страницу прочитать не вышло: {type(e).__name__}. {r['url']}"
+            if not text_page:
+                return f"Страницу открыл, но текста в ней не нашёл: {r['url']}"
+            title = r.get("title") or r["url"]
+            remember_page(mem, r["url"], text_page, title)
+            save_mem(mem)
+            pushed = remember_knowledge(state.get("last_web_query") or title,
+                                        title, text_page, r["url"])
+            return (f"Прочитал «{title}» ({len(text_page)} знаков сохранил):\n"
+                    f"{text_page[:600]}…\n(страница — в памяти, суть — в журнале знаний){pushed}")
         if kind == "SEARCH":
             q = match.group(1).strip()
             if not q:
@@ -1104,7 +1504,9 @@ def handle_message(text, mem, state):
                     "• болтать: «как дела», «мне скучно», «я устал»\n"
                     "• сторожить сеть: сообщу, когда интернет появится/пропадёт\n"
                     "• искать: «поиск: рецепт блинов» — открою браузер\n"
-                    "• вики: «вики: кот» — короткий ответ из Википедии (сеть)\n"
+                    "• вики: «вики: кот» — настоящий поиск вики, найденное — в журнал\n"
+                    "• гугли: «гугли: как варить борщ» — поиск по сайтам, «прочитай 1» — прочитать\n"
+                    "• знания: «что нашёл» — журнал (и на GitHub), «очисти знания», «лимит знаний: N»\n"
                     "• читать: «прочитай: ссылка» — сохраню страницу, «что ты прочитал»\n"
                     "• гитхаб: «запиши в гитхаб: ...», «гитхаб» — статус и настройка\n"
                     "• бэкап: «бэкап» и «восстанови» — память в GitHub\n"
