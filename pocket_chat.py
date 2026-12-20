@@ -440,8 +440,6 @@ def due_reminders(mem):
         keep.append(r)
     mem["reminders"] = keep
     return fired
-
-
 # ---------------- планировщик задач (план, сроки) ----------------
 
 WEEKDAYS = {
@@ -489,7 +487,10 @@ def parse_when(raw):
             num = md.group(2); u = (md.group(3) or "").lower()
             n = WORD_NUM.get(num.lower()) or float(num)
             if u.startswith("мин"):
-             else:
+                dur = n / 60.0
+            elif u.startswith("дн"):
+                dur = n * 24.0
+            else:
                 dur = float(n)
         if dur > 720:  # дольше месяца задача не бывает — режем
             dur = 720.0
@@ -516,7 +517,6 @@ def parse_when(raw):
             mins = 5256000
         text = _cut(text, rel)
         return now + timedelta(minutes=mins), dur, _clean_task_text(text), urgent
-
 
     hh = mm = None
     day_off = 0
@@ -1263,4 +1263,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
