@@ -3,7 +3,7 @@ title = Карманный Товарищ
 package.name = pocketfriend
 package.domain = org.ded190
 package.numeric_version = 1
-version = 0.2.0
+version = 0.2.1
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,json
