@@ -489,14 +489,11 @@ def parse_when(raw):
             num = md.group(2); u = (md.group(3) or "").lower()
             n = WORD_NUM.get(num.lower()) or float(num)
             if u.startswith("мин"):
-                dur = n / 60.0
-            elif u.startswith("дн"):
-                dur = n * 24.0
              else:
-                  dur = float(n)
-         if dur > 720:  # дольше месяца задача не бывает — режем
-             dur = 720.0
-         text = _cut(text, md)
+                dur = float(n)
+        if dur > 720:  # дольше месяца задача не бывает — режем
+            dur = 720.0
+        text = _cut(text, md)
 
     now = datetime.now()
 
@@ -515,11 +512,12 @@ def parse_when(raw):
             num = rel.group(2)
             n = WORD_NUM.get(num.lower()) or float(num)
             mins = n * 60 if u.startswith(("час", "ч")) else (n * 1440 if u.startswith("дн") else n)
-             n = WORD_NUM.get(num.lower()) or float(num)
-             mins = n * 60 if u.startswith(("час", "ч")) else (n * 1440 if u.startswith("дн") else n)
-         if mins > 5256000:  # дальше 10 лет вперёд не бывает — режем
-             mins = 5256000
-         text = _cut(text, rel)
+        if mins > 5256000:  # дальше 10 лет вперёд не бывает — режем
+            mins = 5256000
+        text = _cut(text, rel)
+        return now + timedelta(minutes=mins), dur, _clean_task_text(text), urgent
+
+
     hh = mm = None
     day_off = 0
     wday = None
