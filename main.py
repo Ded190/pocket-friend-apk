@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  КАРМАННЫЙ ТОВАРИЩ — чат-интерфейс (Kivy) v0.2
+#  КАРМАННЫЙ ТОВАРИЩ — чат-интерфейс (Kivy) v0.3
+#  v0.3: чиню voice (mActivity вместо mCurrentActivity, ошибки по шагам),
+#    клавиатура больше не закрывает поле ввода (soft_input_mode=resize),
+#    команда «чур ...» — голосовой клич, worker снова метод класса.
 #  Файлы проекта: main.py (этот) + bot_core.py (логика бота v0.11)
 #  Сборка: buildozer.spec + .github/workflows/build.yml → APK
 # ============================================================
@@ -18,7 +21,7 @@ from kivy.core.window import Window
 from kivy.metrics import dp, sp
 from kivy.graphics import Color, RoundedRectangle
 
-Window.soft_input_mode = "below_target"   # клавиатура не закрывает поле ввода
+Window.soft_input_mode = "resize"   # клавиатура сжимает окно — поле ввода всегда видно
 
 import bot_core
 
@@ -213,92 +216,117 @@ class ChatApp(App):
         self.net_label.text = "…" if s is None else ("сеть есть" if s else "офлайн")
 
     def start_voice(self, *a):
-        """Голосовой ввод: системный SpeechRecognizer -> текст в поле ввода."""
+        """Голосовой ввод: системный SpeechRecognizer -> текст в поле ввода.
+        Каждый шаг в своём try — по сообщению видно, на чём споткнулось."""
         self.speak_bubble("Голос: стартую распознавание…")
         try:
             from jnius import autoclass, PythonJavaClass, java_method
-        except Exception:
-            self.speak_bubble("Голос работает только в приложении на телефоне. Напиши текстом 🙂")
+        except Exception as e:
+            self.speak_bubble("Голос: нет pyjnius — " + type(e).__name__ + ": " + str(e))
             return
         try:
-            act = autoclass("org.kivy.android.PythonActivity").mCurrentActivity
+            PA = autoclass("org.kivy.android.PythonActivity")
+        except Exception as e:
+            self.speak_bubble("Голос: активити — " + type(e).__name__ + ": " + str(e))
+            return
+        try:
+            act = getattr(PA, "mCurrentActivity", None) or getattr(PA, "mActivity", None)
+        except Exception:
+            act = None
+        if act is None:
+            self.speak_bubble("Голос: активити ещё не готово — нажми «Говори» ещё раз.")
+            return
+        try:
             SR = autoclass("android.speech.SpeechRecognizer")
             RI = autoclass("android.speech.RecognizerIntent")
             Intent = autoclass("android.content.Intent")
         except Exception as e:
-            self.speak_bubble("Распознаватель речи не нашёлся: " + type(e).__name__)
+            self.speak_bubble("Голос: классы речи — " + type(e).__name__ + ": " + str(e))
             return
-        if not SR.isRecognitionAvailable(act):
-            self.speak_bubble("Распознавание речи недоступно: проверь «голосовой ввод» в настройках системы.")
+        try:
+            ok = SR.isRecognitionAvailable(act)
+        except Exception as e:
+            ok = None  # не удалось спросить — пробуем всё равно
+        if ok is False:
+            self.speak_bubble("На телефоне нет распознавания речи.\n"
+                              "Поставь из Play Маркета «Speech Services by Google»\n"
+                              "(или «Голосовой ввод Google») и разреши микрофон.")
             return
         try:
             if self._recognizer is not None:
                 self._recognizer.destroy()
         except Exception:
             pass
+        self._recognizer = None
 
         friend = self
+        if not hasattr(self, "_voice_listener") or self._voice_listener is None:
+            class Listener(PythonJavaClass):
+                __javainterfaces__ = ["android/speech/RecognitionListener"]
+                __javacontext__ = "self"
 
-        class Listener(PythonJavaClass):
-            __javainterfaces__ = ["android/speech/RecognitionListener"]
-            __javacontext__ = "self"
-
-            @java_method("()V")
-            def onReadyForSpeech(self):
-                pass
-            @java_method("()V")
-            def onBeginningOfSpeech(self):
-                friend.speak_bubble("Слушаю…")
-            @java_method("()V")
-            def onEndOfSpeech(self):
-                pass
-            @java_method("(F)V")
-            def onRmsChanged(self, rmsdB):
-                pass
-            @java_method("([B)V")
-            def onBufferReceived(self, buffer):
-                pass
-            @java_method("(I)V")
-            def onError(self, err):
-                msgs = {6: "Тишина — не услышал тебя",
-                        7: "Не разобрал, повтори ещё раз",
-                        8: "Голосовой сервис недоступен (проверь голосовой ввод Google)",
-                        9: "Нет доступа к микрофону — разреши микрофон для приложения"}
-                friend.speak_bubble(msgs.get(err, "Ошибка распознавания, код " + str(err)))
-            @java_method("(Landroid/os/Bundle;)V")
-            def onPartialResults(self, partialResults):
-                pass
-            @java_method("(Landroid/os/Bundle;)V")
-            def onResults(self, results):
-                text = ""
-                try:
-                    arr = results.getStringArrayList(SR.RESULTS_RECOGNITION)
-                    if arr is not None and arr.size() > 0:
-                        text = str(arr.get(0))
-                except Exception:
+                @java_method("()V")
+                def onReadyForSpeech(self):
                     pass
-                if text:
-                    Clock.schedule_once(lambda dt: friend._voice_result(text), 0)
-                else:
-                    friend.speak_bubble("Не услышал ни слова. Попробуй ещё раз или напиши текстом.")
-            @java_method("(ILandroid/os/Bundle;)V")
-            def onEvent(self, eventType, params):
-                pass
+                @java_method("()V")
+                def onBeginningOfSpeech(self):
+                    friend.speak_bubble("Слушаю…")
+                @java_method("()V")
+                def onEndOfSpeech(self):
+                    pass
+                @java_method("(F)V")
+                def onRmsChanged(self, rmsdB):
+                    pass
+                @java_method("([B)V")
+                def onBufferReceived(self, buffer):
+                    pass
+                @java_method("(I)V")
+                def onError(self, err):
+                    msgs = {6: "Тишина — не услышал тебя",
+                            7: "Не разобрал, повтори ещё раз",
+                            8: "Голосовой сервис недоступен (Speech Services by Google выключен?)",
+                            9: "Нет доступа к микрофону — разреши микрофон для приложения"}
+                    friend.speak_bubble(msgs.get(err, "Ошибка распознавания, код " + str(err)))
+                @java_method("(Landroid/os/Bundle;)V")
+                def onPartialResults(self, partialResults):
+                    pass
+                @java_method("(Landroid/os/Bundle;)V")
+                def onResults(self, results):
+                    text = ""
+                    try:
+                        arr = results.getStringArrayList(SR.RESULTS_RECOGNITION)
+                        if arr is not None and arr.size() > 0:
+                            text = str(arr.get(0))
+                    except Exception:
+                        pass
+                    if text:
+                        Clock.schedule_once(lambda dt: friend._voice_result(text), 0)
+                    else:
+                        friend.speak_bubble("Не услышал ни слова. Попробуй ещё раз или напиши текстом.")
+                @java_method("(ILandroid/os/Bundle;)V")
+                def onEvent(self, eventType, params):
+                    pass
+            self._voice_listener = Listener()
 
         try:
             intent = Intent(RI.ACTION_RECOGNIZE_SPEECH)
             intent.putExtra(RI.EXTRA_LANGUAGE_MODEL, RI.LANGUAGE_MODEL_FREE_FORM)
             intent.putExtra(RI.EXTRA_LANGUAGE, "ru")
             intent.putExtra(RI.EXTRA_MAX_RESULTS, 3)
-            try:
-                intent.putExtra(RI.EXTRA_PREFER_OFFLINE, True)
-            except Exception:
-                pass
-            self._recognizer = SR.createSpeechRecognizer(act)
-            self._recognizer.setRecognitionListener(Listener())
-            self._recognizer.startListening(intent)
         except Exception as e:
-            self.speak_bubble("Не смог запустить микрофон: " + type(e).__name__)
+            self.speak_bubble("Голос: интент — " + type(e).__name__ + ": " + str(e))
+            return
+        try:
+            intent.putExtra(RI.EXTRA_PREFER_OFFLINE, True)
+        except Exception:
+            pass  # поле есть не на всех версиях Android — не критично
+        try:
+            sr = SR.createSpeechRecognizer(act)
+            sr.setRecognitionListener(self._voice_listener)
+            sr.startListening(intent)
+            self._recognizer = sr
+        except Exception as e:
+            self.speak_bubble("Голос: запуск — " + type(e).__name__ + ": " + str(e))
 
     def _voice_result(self, text):
         self.inp.text = text
@@ -329,26 +357,28 @@ class ChatApp(App):
         self.add_bubble(text, mine=True)
         threading.Thread(target=self.worker, args=(text,), daemon=True).start()
 
-        def worker(self, text):
-            reply = bot_core.handle_message(text, self.mem, self.state)
-            # картинки из ответа бота: [IMG:ссылка] -> показываем в чате
-            imgs = re.findall(r"\[IMG:(\S+?)\]", reply)
-            if imgs:
-                reply = re.sub(r"\s*\[IMG:\S+?\]", "", reply).strip()
-            # знакомство с именем (как в консольной версии)
-            if self.state.get("ask_name") and not any(re.search(p, text.lower()) for p, _ in bot_core.RULES):
-                words = re.findall(r"[а-яёa-z\-]{2,}", text.lower())
-                if 1 <= len(words) <= 2:
-                    self.mem["name"] = words[0].capitalize()
-                    self.state["ask_name"] = False
-                    bot_core.save_mem(self.mem)
-                    reply = f"Приятно, {self.mem['name']}! Запомнил на века. Скажи «помощь» — узнаешь мои умения."
-                else:
-                    reply += "\nА между делом — как тебя зовут?"
-                    bot_core.save_mem(self.mem)
-            Clock.schedule_once(lambda dt: self.add_bubble(reply), 0)
-            for u in imgs:
-                Clock.schedule_once(lambda dt, url=u: self.add_image(url), 0.15)
+    def worker(self, text):
+        # «чур привет» / «чур найди кот» -> голосовой клич: снимаем «чур» в начале
+        text = re.sub(r"^\s*ч[уу]р\b[,:]?!*\s*", "", text, flags=re.IGNORECASE)
+        reply = bot_core.handle_message(text, self.mem, self.state)
+        # картинки из ответа бота: [IMG:ссылка] -> показываем в чате
+        imgs = re.findall(r"\[IMG:(\S+?)\]", reply)
+        if imgs:
+            reply = re.sub(r"\s*\[IMG:\S+?\]", "", reply).strip()
+        # знакомство с именем (как в консольной версии)
+        if self.state.get("ask_name") and not any(re.search(p, text.lower()) for p, _ in bot_core.RULES):
+            words = re.findall(r"[а-яёa-z\-]{2,}", text.lower())
+            if 1 <= len(words) <= 2:
+                self.mem["name"] = words[0].capitalize()
+                self.state["ask_name"] = False
+                bot_core.save_mem(self.mem)
+                reply = f"Приятно, {self.mem['name']}! Запомнил на века. Скажи «помощь» — узнаешь мои умения."
+            else:
+                reply += "\nА между делом — как тебя зовут?"
+                bot_core.save_mem(self.mem)
+        Clock.schedule_once(lambda dt: self.add_bubble(reply), 0)
+        for u in imgs:
+            Clock.schedule_once(lambda dt, url=u: self.add_image(url), 0.15)
 
     def on_stop(self):
         try:
