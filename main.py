@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  КАРМАННЫЙ ТОВАРИЩ — чат-интерфейс (Kivy) v0.3
-#  v0.3: чиню voice (mActivity вместо mCurrentActivity, ошибки по шагам),
-#    клавиатура больше не закрывает поле ввода (soft_input_mode=resize),
-#    команда «чур ...» — голосовой клич, worker снова метод класса.
+#  КАРМАННЫЙ ТОВАРИЩ — чат-интерфейс (Kivy) v0.4
+#  v0.4: голос с горячим словом «чур» (слушает постоянно, как «Ок, Гугл»:
+#        «чур» — бот слушает команду следующие 12 секунд; «чур план» — сразу),
+#        тёмный чат в стиле современных ассистентов (пузыри, статус сети,
+#        переключатель микрофона в шапке), клавиатура больше не закрывает
+#        поле ввода (resize + резервная авто-подстройка), кнопка ОК и отправка
+#        работают (worker — метод класса, а не вложенная функция).
+#  v0.2: кнопка «Говори», permissions, чёрный ящик ошибок.
 #  Файлы проекта: main.py (этот) + bot_core.py (логика бота v0.11)
 #  Сборка: buildozer.spec + .github/workflows/build.yml → APK
 # ============================================================
-import os, re, json, threading
+import os, re, json, time, threading
+from datetime import datetime
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
@@ -21,17 +26,19 @@ from kivy.core.window import Window
 from kivy.metrics import dp, sp
 from kivy.graphics import Color, RoundedRectangle
 
-Window.soft_input_mode = "resize"   # клавиатура сжимает окно — поле ввода всегда видно
+Window.soft_input_mode = "resize"   # клавиатура ужимает окно; ниже есть и резервная подстройка
 
 import bot_core
 
-BG = (0.078, 0.102, 0.133, 1)      # фон: тёмно-синий
-PANEL = (0.11, 0.145, 0.188, 1)    # шапка и панель ввода
-ME = (0.23, 0.48, 0.84, 1)         # пузырь моих сообщений
-BOT = (0.17, 0.21, 0.26, 1)        # пузырь бота
-TEXT = (0.91, 0.93, 0.96, 1)
-MUTED = (0.62, 0.68, 0.76, 1)
-ACCENT = (0.45, 0.68, 0.95, 1)     # курсор ввода (светло-голубой)
+BG = (0.043, 0.047, 0.086, 1)      # фон: почти чёрный с синевой
+PANEL = (0.086, 0.094, 0.157, 1)   # шапка и панель ввода
+ME = (0.157, 0.333, 0.780, 1)      # пузырь моих сообщений: синий
+BOT = (0.110, 0.122, 0.196, 1)     # пузырь бота: графитовый
+TEXT = (0.925, 0.937, 0.976, 1)
+MUTED = (0.60, 0.64, 0.72, 1)
+ACCENT = (1.0, 0.76, 0.28, 1)      # янтарный: микрофон/подсветка
+GOOD = (0.30, 0.80, 0.49, 1)       # зелёный: всё работает
+BAD = (0.85, 0.30, 0.30, 1)        # красный: голос сломался
 
 # Kivy не рисует цветные эмодзи — убираем их из ответов, чтобы не были квадратами
 EMOJI_RE = re.compile(
@@ -54,6 +61,263 @@ def rounded(widget, color, radius=12):
                 size=lambda i, v: setattr(widget._bg, "size", v))
 
 
+# ---------------- голос: горячее слово «чур» ----------------
+
+WAKE_RE = re.compile(r"^\s*ч[уу]р\b[,.!?\s]*(.*)$", re.IGNORECASE)
+WAKE_WINDOW = 12.0  # секунд после «чур», когда принимаем команду без повтора слова
+
+PREFS = os.path.join(bot_core.DATA_DIR, "pocket_prefs.json")
+
+
+def load_prefs():
+    try:
+        with open(PREFS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_prefs(d):
+    try:
+        with open(PREFS, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def split_wake(text):
+    """('cmd', 'текст') — после «чур»; ('wake', '') — только «чур»;
+    (None, None) — слова «чур» не было. «Чурка» не срабатывает."""
+    m = WAKE_RE.match((text or "").strip())
+    if not m:
+        return None, None
+    cmd = m.group(1).strip().strip(",.!?— ")
+    return ("cmd", cmd) if cmd else ("wake", "")
+
+
+try:
+    from jnius import autoclass, PythonJavaClass, java_method
+    _JNIUS_OK = True
+except Exception:
+    _JNIUS_OK = False
+
+
+if _JNIUS_OK:
+
+    class VoiceListener(PythonJavaClass):
+        __javainterfaces__ = ["android/speech/RecognitionListener"]
+
+        def __init__(self, sink):
+            super().__init__()
+            self.sink = sink
+
+        @java_method("(Landroid/os/Bundle;)V")
+        def onReadyForSpeech(self, params):
+            self.sink("ready", None)
+
+        @java_method("()V")
+        def onBeginningOfSpeech(self):
+            self.sink("speech", None)
+
+        @java_method("(F)V")
+        def onRmsChanged(self, rms):
+            pass
+
+        @java_method("([B)V")
+        def onBufferReceived(self, buf):
+            pass
+
+        @java_method("()V")
+        def onEndOfSpeech(self):
+            self.sink("end", None)
+
+        @java_method("(I)V")
+        def onError(self, err):
+            self.sink("error", int(err))
+
+        def _pick(self, bundle):
+            arr = bundle.getStringArrayList(autoclass("android.speech.SpeechRecognizer").RESULTS_RECOGNITION)
+            if arr is not None and arr.size() > 0:
+                return str(arr.get(0))
+            return ""
+
+        @java_method("(Landroid/os/Bundle;)V")
+        def onResults(self, results):
+            self.sink("final", self._pick(results))
+
+        @java_method("(Landroid/os/Bundle;)V")
+        def onPartialResults(self, partial):
+            self.sink("partial", self._pick(partial))
+
+        @java_method("(ILandroid/os/Bundle;)V")
+        def onEvent(self, etype, params):
+            pass
+
+
+class VoiceController:
+    """Постоянное прослушивание: SpeechRecognizer перезапускается сам,
+    wake-слово «чур» включает командное окно на 12 секунд."""
+    ERR = {1: "нет сети, распознавание перезапущу", 2: "сбой голосового сервиса",
+           3: "звук не записался", 4: "сервис не отвечает", 5: "сервис занят",
+           6: "тишина", 7: "не разобрал речь",
+           8: "голосовой сервис недоступен — нужен «голосовой ввод Google»",
+           9: "нет доступа к микрофону — разреши микрофон приложению"}
+
+    def __init__(self, app):
+        self.app = app
+        self.want_on = True
+        self.ready = False
+        self.reason = ""
+        self.sr = None
+        self.listener = None
+        self.armed_until = 0.0
+        self.fails = 0
+        self.SRCls = self.RI = self.Intent = self.act = None
+        if not _JNIUS_OK:
+            self.reason = "пока работаю без телефона — пиши текстом"
+            return
+        try:
+            PAc = autoclass("org.kivy.android.PythonActivity")
+            self.act = getattr(PAc, "mCurrentActivity", None)
+            if self.act is None:
+                self.act = getattr(PAc, "mActivity", None)
+        except Exception:
+            self.act = None
+        if self.act is None:
+            self.reason = "активити не нашлось — перезапусти приложение"
+            return
+        try:
+            self.SRCls = autoclass("android.speech.SpeechRecognizer")
+            if not self.SRCls.isRecognitionAvailable(self.act):
+                self.reason = "распознавание речи выключено в системе (голосовой ввод Google)"
+                return
+            self.RI = autoclass("android.speech.RecognizerIntent")
+            self.Intent = autoclass("android.content.Intent")
+            self.ready = True
+        except Exception as e:
+            self.ready = False
+            self.reason = "не смог подготовить распознаватель: " + type(e).__name__
+
+    def _make_intent(self):
+        intent = self.Intent(self.RI.ACTION_RECOGNIZE_SPEECH)
+        intent.putExtra(self.RI.EXTRA_LANGUAGE_MODEL, self.RI.LANGUAGE_MODEL_FREE_FORM)
+        intent.putExtra(self.RI.EXTRA_LANGUAGE, "ru")
+        intent.putExtra(self.RI.EXTRA_MAX_RESULTS, 3)
+        for extra, val in (("EXTRA_PREFER_OFFLINE", True),
+                           ("EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS", 8000),
+                           ("EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS", 15000),
+                           ("EXTRA_PARTIAL_RESULTS", True)):
+            try:
+                intent.putExtra(getattr(self.RI, extra), val)
+            except Exception:
+                pass
+        return intent
+
+    def start(self, silent=False):
+        if not self.ready:
+            if not silent:
+                self.app.system_msg("Голос не заработал: " + self.reason)
+            return
+        if self.sr is None:
+            self.sr = self.SRCls.createSpeechRecognizer(self.act)
+            self.listener = VoiceListener(self.on_event)
+            self.sr.setRecognitionListener(self.listener)
+        try:
+            self.sr.startListening(self._make_intent())
+            self.fails = 0
+            self.app.voice_state("listening")
+            if not silent:
+                self.app.system_msg("Голос включен: говори «чур» и команду. Например: «чур план».")
+        except Exception as e:
+            self.app.system_msg("Микрофон не запустился: " + type(e).__name__)
+
+    def restart(self, delay=0.6):
+        Clock.schedule_once(lambda dt: self._restart_now(), delay)
+
+    def _restart_now(self):
+        if not self.want_on:
+            return
+        try:
+            if self.sr is not None:
+                self.sr.destroy()
+        except Exception:
+            pass
+        self.sr = None
+        self.start(silent=True)
+
+    def stop(self):
+        self.want_on = False
+        try:
+            if self.sr is not None:
+                self.sr.stopListening()
+                self.sr.destroy()
+        except Exception:
+            pass
+        self.sr = None
+        self.app.voice_state("off")
+
+    def toggle(self):
+        if self.want_on:
+            prefs = load_prefs()
+            prefs["voice"] = False
+            save_prefs(prefs)
+            self.stop()
+            self.app.system_msg("Голос выключен. Включить — кнопка «Голос: выкл» в шапке.")
+        else:
+            prefs = load_prefs()
+            prefs["voice"] = True
+            save_prefs(prefs)
+            self.want_on = True
+            self.start()
+
+    def on_event(self, kind, payload):
+        Clock.schedule_once(lambda dt: self._on_event(kind, payload), 0)
+
+    def _on_event(self, kind, payload):
+        if not self.want_on:
+            return
+        if kind == "ready":
+            self.app.voice_state("listening")
+        elif kind == "speech":
+            self.app.voice_state("speech")
+        elif kind == "partial":
+            self._handle_text(payload, partial=True)
+        elif kind == "final":
+            self._handle_text(payload, partial=False)
+            self.restart(0.4)
+        elif kind == "error":
+            code = payload
+            if code in (1, 6, 7):      # сеть/тишина/не разобрал — обычное дело
+                self.fails += 1
+                self.restart(1.5 if self.fails >= 4 else 0.6)
+            elif code == 5:            # сервис занят
+                self.restart(0.6)
+            elif code in (8, 9, 2):    # нет сервиса или прав — дальше без голоса
+                self.want_on = False
+                self.app.voice_state("error")
+                self.app.system_msg("Голос остановлен: " + self.ERR.get(code, "сбой сервиса"))
+            else:
+                self.restart(1.0)
+
+    def _handle_text(self, text, partial):
+        if not text:
+            return
+        kind, cmd = split_wake(text)
+        if kind is None:
+            if not partial and self.armed_until > time.time():
+                self.armed_until = 0.0
+                self.app.voice_dispatch(text)
+            return
+        if kind == "wake":
+            if self.armed_until < time.time() - 0.5:
+                self.armed_until = time.time() + WAKE_WINDOW
+                self.app.system_msg("Слушаю! Скажи команду, например: «план», «найди кота».")
+            return
+        if not partial and kind == "cmd":
+            self.armed_until = 0.0
+            self.app.voice_dispatch(cmd)
+
+
 class Bubble(Label):
     def __init__(self, text, mine=False, system=False, **kw):
         super().__init__(**kw)
@@ -62,12 +326,12 @@ class Bubble(Label):
         self.halign = "center" if system else ("right" if mine else "left")
         self.valign = "middle"
         self.size_hint_y = None
-        self.padding = [dp(12), dp(9)]
+        self.padding = [dp(12), dp(10)]
         self.font_size = sp(15)
         self.color = MUTED if system else TEXT
         self.text = strip_emoji(text)
         self._bg_color = MUTED[:3] + (0.14,) if system else (ME if mine else BOT)
-        rounded(self, self._bg_color, radius=16)
+        rounded(self, self._bg_color, radius=18)
         self.bind(texture_size=self._upd_h, width=self._upd_tw)
         self._upd_h()
 
@@ -75,7 +339,7 @@ class Bubble(Label):
         self.text_size = (self.width - dp(24), None)
 
     def _upd_h(self, *a):
-        self.height = max(dp(42), self.texture_size[1] + dp(18))
+        self.height = max(dp(42), self.texture_size[1] + dp(20))
 
 
 class ChatApp(App):
@@ -93,19 +357,28 @@ class ChatApp(App):
         except Exception:
             pass
 
-        self._recognizer = None   # системный распознаватель речи
-        self.restored = False   # восстановление с GitHub делаем в after_start, чтобы не тормозить запуск
+        self.voice = VoiceController(self)
+        self.restored = False
+        self._h_pre = Window.height
+        self._kbd_pad = 0
+
         root = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
 
-        # --- шапка ---
-        head = BoxLayout(size_hint_y=None, height=dp(48), padding=[dp(12), 0], spacing=dp(8))
-        rounded(head, PANEL)
-        head.add_widget(Label(text="Карманный Товарищ", bold=True, font_size=sp(17),
+        # --- шапка: имя, сеть, микрофон ---
+        head = BoxLayout(size_hint_y=None, height=dp(50), padding=[dp(12), dp(4)], spacing=dp(8))
+        rounded(head, PANEL, 16)
+        head.add_widget(Label(text="Карманный Товарищ", bold=True, font_size=sp(16),
                               color=TEXT, size_hint_x=1))
-        self.net_label = Label(text="…", font_size=sp(13), color=MUTED, size_hint_x=None,
-                               width=dp(90), halign="right")
+        self.net_label = Label(text="…", font_size=sp(12), color=MUTED, size_hint_x=None,
+                               width=dp(72), halign="right")
         self.net_label.bind(size=lambda i, s: setattr(i, "text_size", s))
         head.add_widget(self.net_label)
+        self.mic_btn = Button(text="Голос: вкл", font_size=sp(11), bold=True,
+                              size_hint_x=None, width=dp(96),
+                              background_normal="", background_down="",
+                              background_color=GOOD, color=TEXT)
+        self.mic_btn.bind(on_press=lambda *a: self.voice.toggle())
+        head.add_widget(self.mic_btn)
         root.add_widget(head)
 
         # --- лента сообщений ---
@@ -115,28 +388,23 @@ class ChatApp(App):
         self.scroll.add_widget(self.grid)
         root.add_widget(self.scroll)
 
-        # --- панель ввода ---
+        # --- панель ввода: поле + кнопка отправки ---
         bar = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
-        rounded(bar, PANEL)
-        self.inp = TextInput(multiline=False, hint_text="Напиши что-нибудь…",
+        rounded(bar, PANEL, 16)
+        self.inp = TextInput(multiline=False, hint_text="Напиши или скажи «чур» + команду…",
                              font_size=sp(15), foreground_color=TEXT,
                              background_color=BG, cursor_color=ACCENT,
                              padding=[dp(14), dp(14), dp(10), dp(14)])
-        self.inp.bind(on_text_validate=self.send)
+        self.inp.bind(on_text_validate=self.send, focus=self.on_focus)
         bar.add_widget(self.inp)
-        mic = Button(text="Говори", font_size=sp(12), bold=True, size_hint_x=None, width=dp(70),
-                     background_normal="", background_down="",
-                     background_color=ACCENT, color=TEXT)
-        mic.bind(on_press=self.start_voice)
-        bar.add_widget(mic)
-        btn = Button(text="OK", font_size=sp(16), bold=True, size_hint_x=None, width=dp(64),
+        btn = Button(text="Отправить", font_size=sp(13), bold=True, size_hint_x=None, width=dp(104),
                      background_normal="", background_down="",
                      background_color=ME, color=TEXT)
         btn.bind(on_press=self.send)
         bar.add_widget(btn)
         root.add_widget(bar)
 
-        # --- старт: приветствие и сторож сети ---
+        # --- старт: приветствие, сторож сети, проверки ---
         self.watcher = bot_core.NetWatcher(interval=20, notify=self.on_net_event)
         self.state["watcher"] = self.watcher
         self.watcher.start()
@@ -147,7 +415,7 @@ class ChatApp(App):
         return root
 
     def after_start(self, dt):
-        """Авто-восстановление памяти с GitHub, затем запрос разрешений."""
+        """Восстановление с GitHub, разрешения, запуск голоса."""
         if not self.restored and self.mem.get("meetings", 0) == 0 and not self.mem.get("facts"):
             try:
                 content = bot_core.read_backup()
@@ -160,10 +428,9 @@ class ChatApp(App):
             except Exception:
                 pass
         if self.restored:
-            self.add_bubble(
+            self.system_msg(
                 f"Нашёл свой бэкап на GitHub и вспомнил всё: фактов "
-                f"{len(self.mem.get('facts', []))}, дней {len(self.mem.get('days', []))}.",
-                system=True)
+                f"{len(self.mem.get('facts', []))}, дней {len(self.mem.get('days', []))}.")
         try:
             from android.permissions import request_permissions, Permission
             request_permissions([Permission.RECORD_AUDIO,
@@ -171,6 +438,14 @@ class ChatApp(App):
                                  Permission.POST_NOTIFICATIONS])
         except Exception:
             pass
+        if self.voice.ready and load_prefs().get("voice", True):
+            self.voice.want_on = True
+            self.voice.start()
+        else:
+            self.mic_btn.background_color = MUTED
+            if not self.voice.ready:
+                self.system_msg("Голос пока не заработал: " + self.voice.reason +
+                                ". Напиши текстом — остальное всё умею.")
 
     # ---------- сообщения ----------
 
@@ -188,8 +463,21 @@ class ChatApp(App):
         b.bind(height=row.setter("height"))
         self.grid.add_widget(row)
         Clock.schedule_once(self.scroll_end, 0.05)
+
     def scroll_end(self, *a):
         self.scroll.scroll_y = 0
+
+    def system_msg(self, text):
+        Clock.schedule_once(lambda dt: self.add_bubble(text, system=True), 0)
+
+    def voice_state(self, kind):
+        """Обновить кнопку микрофона: вкл/слушаю/говори/выкл/ошибка."""
+        states = {"on": ("Голос: вкл", GOOD), "listening": ("Слушаю…", GOOD),
+                  "speech": ("Говори…", ACCENT), "off": ("Голос: выкл", MUTED),
+                  "error": ("Голос: сбой", BAD)}
+        txt, col = states.get(kind, ("Голос: вкл", GOOD))
+        self.mic_btn.text = txt
+        self.mic_btn.background_color = col
 
     def add_image(self, url):
         """Картинка в чате: подгружается по сети, при ошибке тихо пропускается."""
@@ -215,126 +503,14 @@ class ChatApp(App):
         s = self.state["watcher"].state if self.state.get("watcher") else None
         self.net_label.text = "…" if s is None else ("сеть есть" if s else "офлайн")
 
-    def start_voice(self, *a):
-        """Голосовой ввод: системный SpeechRecognizer -> текст в поле ввода.
-        Каждый шаг в своём try — по сообщению видно, на чём споткнулось."""
-        self.speak_bubble("Голос: стартую распознавание…")
-        try:
-            from jnius import autoclass, PythonJavaClass, java_method
-        except Exception as e:
-            self.speak_bubble("Голос: нет pyjnius — " + type(e).__name__ + ": " + str(e))
+    def voice_dispatch(self, cmd):
+        """Команда пришла голосом: показать и обработать как обычное сообщение."""
+        cmd = (cmd or "").strip()
+        if not cmd:
             return
-        try:
-            PA = autoclass("org.kivy.android.PythonActivity")
-        except Exception as e:
-            self.speak_bubble("Голос: активити — " + type(e).__name__ + ": " + str(e))
-            return
-        try:
-            act = getattr(PA, "mCurrentActivity", None) or getattr(PA, "mActivity", None)
-        except Exception:
-            act = None
-        if act is None:
-            self.speak_bubble("Голос: активити ещё не готово — нажми «Говори» ещё раз.")
-            return
-        try:
-            SR = autoclass("android.speech.SpeechRecognizer")
-            RI = autoclass("android.speech.RecognizerIntent")
-            Intent = autoclass("android.content.Intent")
-        except Exception as e:
-            self.speak_bubble("Голос: классы речи — " + type(e).__name__ + ": " + str(e))
-            return
-        try:
-            ok = SR.isRecognitionAvailable(act)
-        except Exception as e:
-            ok = None  # не удалось спросить — пробуем всё равно
-        if ok is False:
-            self.speak_bubble("На телефоне нет распознавания речи.\n"
-                              "Поставь из Play Маркета «Speech Services by Google»\n"
-                              "(или «Голосовой ввод Google») и разреши микрофон.")
-            return
-        try:
-            if self._recognizer is not None:
-                self._recognizer.destroy()
-        except Exception:
-            pass
-        self._recognizer = None
-
-        friend = self
-        if not hasattr(self, "_voice_listener") or self._voice_listener is None:
-            class Listener(PythonJavaClass):
-                __javainterfaces__ = ["android/speech/RecognitionListener"]
-                __javacontext__ = "self"
-
-                @java_method("()V")
-                def onReadyForSpeech(self):
-                    pass
-                @java_method("()V")
-                def onBeginningOfSpeech(self):
-                    friend.speak_bubble("Слушаю…")
-                @java_method("()V")
-                def onEndOfSpeech(self):
-                    pass
-                @java_method("(F)V")
-                def onRmsChanged(self, rmsdB):
-                    pass
-                @java_method("([B)V")
-                def onBufferReceived(self, buffer):
-                    pass
-                @java_method("(I)V")
-                def onError(self, err):
-                    msgs = {6: "Тишина — не услышал тебя",
-                            7: "Не разобрал, повтори ещё раз",
-                            8: "Голосовой сервис недоступен (Speech Services by Google выключен?)",
-                            9: "Нет доступа к микрофону — разреши микрофон для приложения"}
-                    friend.speak_bubble(msgs.get(err, "Ошибка распознавания, код " + str(err)))
-                @java_method("(Landroid/os/Bundle;)V")
-                def onPartialResults(self, partialResults):
-                    pass
-                @java_method("(Landroid/os/Bundle;)V")
-                def onResults(self, results):
-                    text = ""
-                    try:
-                        arr = results.getStringArrayList(SR.RESULTS_RECOGNITION)
-                        if arr is not None and arr.size() > 0:
-                            text = str(arr.get(0))
-                    except Exception:
-                        pass
-                    if text:
-                        Clock.schedule_once(lambda dt: friend._voice_result(text), 0)
-                    else:
-                        friend.speak_bubble("Не услышал ни слова. Попробуй ещё раз или напиши текстом.")
-                @java_method("(ILandroid/os/Bundle;)V")
-                def onEvent(self, eventType, params):
-                    pass
-            self._voice_listener = Listener()
-
-        try:
-            intent = Intent(RI.ACTION_RECOGNIZE_SPEECH)
-            intent.putExtra(RI.EXTRA_LANGUAGE_MODEL, RI.LANGUAGE_MODEL_FREE_FORM)
-            intent.putExtra(RI.EXTRA_LANGUAGE, "ru")
-            intent.putExtra(RI.EXTRA_MAX_RESULTS, 3)
-        except Exception as e:
-            self.speak_bubble("Голос: интент — " + type(e).__name__ + ": " + str(e))
-            return
-        try:
-            intent.putExtra(RI.EXTRA_PREFER_OFFLINE, True)
-        except Exception:
-            pass  # поле есть не на всех версиях Android — не критично
-        try:
-            sr = SR.createSpeechRecognizer(act)
-            sr.setRecognitionListener(self._voice_listener)
-            sr.startListening(intent)
-            self._recognizer = sr
-        except Exception as e:
-            self.speak_bubble("Голос: запуск — " + type(e).__name__ + ": " + str(e))
-
-    def _voice_result(self, text):
-        self.inp.text = text
-        self.inp.focus = True
-        self.speak_bubble("Услышал: «" + text + "» — поправь или жми ОК.")
-
-    def speak_bubble(self, text):
-        Clock.schedule_once(lambda dt: self.add_bubble(text, system=True), 0)
+        self.system_msg("Услышал голосом: «" + cmd + "»")
+        self.add_bubble(cmd, mine=True)
+        threading.Thread(target=self.worker, args=(cmd,), daemon=True).start()
 
     def check_reminders(self, dt):
         """Раз в 20 сек проверяем напоминания: сообщение в чат + системное уведомление."""
@@ -348,37 +524,64 @@ class ChatApp(App):
             bot_core.android_notify("Карманный Товарищ", t)
             bot_core.save_mem(self.mem)
 
+    # ---------- клавиатура: не закрывает поле ввода ----------
+
+    def on_focus(self, instance, focused):
+        self._h_pre = Window.height
+        Clock.schedule_once(lambda dt: self._kbd_adapt(focused), 0.4)
+
+    def _kbd_adapt(self, focused):
+        if focused:
+            shrank = abs(Window.height - self._h_pre) > dp(24)
+            if not shrank and self._kbd_pad == 0:
+                # resize не сработал — сдвигаем ленту вверх вручную
+                self._kbd_pad = int(Window.height * 0.40)
+                self.scroll.size_hint_y = None
+                self.scroll.height = max(dp(120),
+                                         Window.height - dp(62) - dp(60) - self._kbd_pad)
+            Clock.schedule_once(self.scroll_end, 0.05)
+        else:
+            if self._kbd_pad:
+                self._kbd_pad = 0
+                self.scroll.size_hint_y = 1
+                Clock.schedule_once(self.scroll_end, 0.05)
+
+    # ---------- отправка и обработка ----------
+
     def send(self, *a):
         text = self.inp.text.strip()
         if not text:
             return
         self.inp.text = ""
-        self.inp.focus = True
         self.add_bubble(text, mine=True)
         threading.Thread(target=self.worker, args=(text,), daemon=True).start()
 
     def worker(self, text):
-        # «чур привет» / «чур найди кот» -> голосовой клич: снимаем «чур» в начале
-        text = re.sub(r"^\s*ч[уу]р\b[,:]?!*\s*", "", text, flags=re.IGNORECASE)
-        reply = bot_core.handle_message(text, self.mem, self.state)
-        # картинки из ответа бота: [IMG:ссылка] -> показываем в чате
-        imgs = re.findall(r"\[IMG:(\S+?)\]", reply)
-        if imgs:
-            reply = re.sub(r"\s*\[IMG:\S+?\]", "", reply).strip()
-        # знакомство с именем (как в консольной версии)
-        if self.state.get("ask_name") and not any(re.search(p, text.lower()) for p, _ in bot_core.RULES):
-            words = re.findall(r"[а-яёa-z\-]{2,}", text.lower())
-            if 1 <= len(words) <= 2:
-                self.mem["name"] = words[0].capitalize()
-                self.state["ask_name"] = False
-                bot_core.save_mem(self.mem)
-                reply = f"Приятно, {self.mem['name']}! Запомнил на века. Скажи «помощь» — узнаешь мои умения."
-            else:
-                reply += "\nА между делом — как тебя зовут?"
-                bot_core.save_mem(self.mem)
-        Clock.schedule_once(lambda dt: self.add_bubble(reply), 0)
-        for u in imgs:
-            Clock.schedule_once(lambda dt, url=u: self.add_image(url), 0.15)
+        """Работает в отдельном потоке: логика бота не тормозит интерфейс."""
+        try:
+            kind, cmd = split_wake(text)
+            if kind == "cmd":
+                text = cmd          # «чур план» -> «план»: чур — только сигнал голоса
+            reply = bot_core.handle_message(text, self.mem, self.state)
+            imgs = re.findall(r"\[IMG:(\S+?)\]", reply)
+            if imgs:
+                reply = re.sub(r"\s*\[IMG:\S+?\]", "", reply).strip()
+            if self.state.get("ask_name") and not any(re.search(p, text.lower()) for p, _ in bot_core.RULES):
+                words = re.findall(r"[а-яёa-z\-]{2,}", text.lower())
+                if 1 <= len(words) <= 2:
+                    self.mem["name"] = words[0].capitalize()
+                    self.state["ask_name"] = False
+                    bot_core.save_mem(self.mem)
+                    reply = f"Приятно, {self.mem['name']}! Запомнил на века. Скажи «помощь» — узнаешь мои умения."
+                else:
+                    reply += "\nА между делом — как тебя зовут?"
+                    bot_core.save_mem(self.mem)
+            Clock.schedule_once(lambda dt: self.add_bubble(reply), 0)
+            for u in imgs:
+                Clock.schedule_once(lambda dt, url=u: self.add_image(url), 0.15)
+        except Exception as e:
+            msg = "Ой, сбой внутри: " + type(e).__name__ + " — напиши Алисе, она поправит."
+            Clock.schedule_once(lambda dt: self.add_bubble(msg, system=True), 0)
 
     def on_stop(self):
         try:
@@ -386,12 +589,10 @@ class ChatApp(App):
         except Exception:
             pass
         try:
-            if self._recognizer is not None:
-                self._recognizer.destroy()
+            self.voice.stop()
         except Exception:
             pass
         self.mem["meetings"] += 1
-        from datetime import datetime
         self.mem["last_seen"] = datetime.now().strftime("%d.%m.%Y %H:%M")
         bot_core.save_mem(self.mem)
 
@@ -414,22 +615,20 @@ def _crash_screen(err):
 
 
 if __name__ == "__main__":
-    import time, traceback
+    import time as _time
+    import traceback
     try:
         ChatApp().run()
     except Exception:
         err = traceback.format_exc()
-        # копия ошибки в файл (чёрный ящик)
         try:
-            from datetime import datetime
             with open(os.path.join(bot_core.DATA_DIR, "crash_log.txt"), "a", encoding="utf-8") as f:
                 f.write("\n=== " + datetime.now().strftime("%d.%m.%Y %H:%M:%S") + " ===\n" + err)
         except Exception:
             pass
-        # показать ошибку на экране и не закрывать приложение молча
         try:
             _crash_screen(err)
             while True:
-                time.sleep(1)
+                _time.sleep(1)
         except Exception:
             pass
